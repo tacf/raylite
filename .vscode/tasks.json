@@ -1,0 +1,46 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "cmake-configure-debug",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "-S", "${workspaceFolder}",
+        "-B", "${workspaceFolder}/build",
+        "-DCMAKE_BUILD_TYPE=Debug"
+      ],
+      "group": "build",
+      "problemMatcher": ["$gcc"],
+      "detail": "Configure the project in Debug mode"
+    },
+    {
+      "label": "cmake-build-debug",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--build", "${workspaceFolder}/build",
+        "--config", "Debug",
+        "-j"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "dependsOn": "cmake-configure-debug",
+      "problemMatcher": ["$gcc"],
+      "detail": "Build the Debug configuration"
+    },
+    {
+      "label": "run-raylite-debug",
+      "type": "shell",
+      "command": "${workspaceFolder}/build/raylite",
+      "dependsOn": "cmake-build-debug",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "detail": "Run raylite from the Debug build"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+CompileFlags:
+  CompilationDatabase: ./build
+  Add:
+    - -I.
+    - -I./build/_deps/raylib-src
+
+    # Standard flags
+    - -std=c11
+    - -Wall
+    - -Wextra
+
+  # Remove problematic flags
+  Remove:
+    - -march=*
+    - -mtune=*
+
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: Strict
+
+Index:
+  Background: Build
