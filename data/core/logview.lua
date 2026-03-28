@@ -11,6 +11,12 @@ function LogView:new()
   self.last_item = core.log_items[#core.log_items]
   self.scrollable = true
   self.yoffset = 0
+
+  -- log view should live in the main/editor tab area,
+  -- but it is not a document-open target
+  self.pane_role = "editor"
+  self.accepts_docs = false
+  self.is_editor = false
 end
 
 

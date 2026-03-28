@@ -57,7 +57,7 @@ static void get_exe_filename(char *buf, int sz) {
 static void init_window_icon(void) {
 #ifndef _WIN32
 #include "../icon.inl"
-  (void)icon_rgba_len; /* unused */
+  (void)icon_rgba_len;
   Image image = {.data = icon_rgba,
                  .width = 64,
                  .height = 64,

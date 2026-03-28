@@ -30,7 +30,7 @@ local function project_scan_thread()
   local function get_files(path, t)
     coroutine.yield()
     t = t or {}
-  local size_limit = config.file_size_limit * 1e6
+    local size_limit = config.file_size_limit * 1e6
     local all = system.list_dir(path) or {}
     local dirs, files = {}, {}
 
@@ -250,9 +250,14 @@ end
 
 function core.set_active_view(view)
   assert(view, "Tried to set active view to nil")
+
   if view ~= core.active_view then
     core.last_active_view = core.active_view
     core.active_view = view
+
+    if view.is_editor then
+      core.last_active_editor_view = view
+    end
   end
 end
 

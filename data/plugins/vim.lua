@@ -1,312 +1,210 @@
--- modkey: vim-style modal editing for lite
--- Provides Normal, Insert, Visual, Visual Line, and Command modes.
+-- vim.lua
+-- Pane-aware, textinput-driven Vim mode for RayLite.
+-- Printable Vim commands are handled from textinput.
+-- Control keys (mainly Escape, optional Ctrl+R) are handled from keypressed.
 
 local core = require "core"
 local command = require "core.command"
 local keymap = require "core.keymap"
-local config = require "core.config"
 local style = require "core.style"
 local common = require "core.common"
 local translate = require "core.doc.translate"
+local search = require "core.doc.search"
 local DocView = require "core.docview"
 local StatusView = require "core.statusview"
-local RootView = require "core.rootview"
+
+local view_translate = DocView.translate or {}
 
 -- ---------------------------------------------------------------------------
 -- State
 -- ---------------------------------------------------------------------------
 
 local vim = {
-  mode = "normal",  -- normal | insert | visual | visual_line
-  count = 0,        -- accumulated count prefix (e.g. 3 in "3w")
+  mode = "normal", -- normal | insert | visual | visual_line | command
+  count = 0,
   count_str = "",
-  pending_op = nil, -- "delete" | "yank" | "change"
-  last_f = nil,     -- { key=, char= } for ; and ,
+  pending_op = nil,       -- delete | yank | change
+  pending_op_count = nil, -- count captured before operator
+  pending_key = nil,      -- g | f | F | t | T | r
+  last_f = nil,           -- { key=, char= }
+  last_search = nil,      -- { text=, forward=bool, pattern=bool, no_case=bool }
+  last_doc_view = nil,
+  command_target_view = nil,
 }
 
 local command_prompt_active = false
 
 -- ---------------------------------------------------------------------------
--- Helpers
+-- View / doc resolution
 -- ---------------------------------------------------------------------------
 
+local function node_for_view(view)
+  return view
+      and core.root_view
+      and core.root_view.root_node
+      and core.root_view.root_node:get_node_for_view(view)
+end
+
+local function is_doc_host_view(view)
+  return view
+      and view:is(DocView)
+      and view.accepts_docs
+      and node_for_view(view) ~= nil
+end
+
+local function remember_doc_view(view)
+  if is_doc_host_view(view) then
+    vim.last_doc_view = view
+  end
+end
+
+if not core.__vim_base_set_active_view then
+  core.__vim_base_set_active_view = core.set_active_view
+  core.set_active_view = function(view)
+    remember_doc_view(view)
+    return core.__vim_base_set_active_view(view)
+  end
+end
+
+local function focused_doc_view()
+  if is_doc_host_view(core.active_view) then
+    remember_doc_view(core.active_view)
+    return core.active_view
+  end
+end
+
+local function current_doc_view()
+  if command_prompt_active and is_doc_host_view(vim.command_target_view) then
+    return vim.command_target_view
+  end
+
+  local view = focused_doc_view()
+  if view then return view end
+
+  if is_doc_host_view(vim.last_doc_view) then
+    return vim.last_doc_view
+  end
+
+  if is_doc_host_view(core.last_active_editor_view) then
+    return core.last_active_editor_view
+  end
+
+  if core.root_view.get_active_doc_node then
+    local node = core.root_view:get_active_doc_node()
+    if node and is_doc_host_view(node.active_view) then
+      return node.active_view
+    end
+  end
+end
+
+local function editor_has_focus()
+  return focused_doc_view() ~= nil
+end
+
 local function dv()
-  local v = core.active_view
-  if v:is(DocView) then return v end
+  return current_doc_view()
 end
 
 local function doc()
-  local v = dv()
-  return v and v.doc
-end
-
-local function is_word_char(ch)
-  return ch and ch:match("[%w_]")
-end
-
-local function clamp_col(d, line, col)
-  return d:sanitize_position(line, col)
-end
-
--- Move cursor, collapsing selection
-local function cursor(d, line, col)
-  d = d or doc()
-  if not d then return end
-  line, col = d:sanitize_position(line, col)
-  d:set_selection(line, col)
-end
-
--- Apply a translate function, optionally repeating count times
-local function apply_motion(fn, view)
-  local d = doc()
-  if not d then return 1, 1 end
-  local line, col = d:get_selection()
-  local n = math.max(1, vim.count)
-  for i = 1, n do
-    if fn == translate.next_line or fn == translate.previous_line
-        or fn == translate.next_page or fn == translate.previous_page then
-      line, col = fn(d, line, col, view or dv())
-    else
-      line, col = fn(d, line, col)
-    end
-    if not line then break end
-  end
-  return d:sanitize_position(line or 1, col or 1)
-end
-
--- Custom w motion: move to start of next word
-local function motion_word_forward()
-  local d = doc()
-  if not d then return 1, 1 end
-  local line, col = d:get_selection()
-  local n = math.max(1, vim.count)
-  for _ = 1, n do
-    local text = d.lines[line]
-    if not text then return d:sanitize_position(line, col) end
-    local i = col
-    while i <= #text and is_word_char(text:sub(i, i)) do
-      i = i + 1
-    end
-    while i <= #text and text:sub(i, i):match("%s") do
-      i = i + 1
-    end
-    if i <= #text then
-      col = i
-    else
-      if line < #d.lines then
-        line = line + 1
-        col = 1
-      end
-    end
-  end
-  return d:sanitize_position(line, col)
-end
-
--- Custom e motion: move to end of current/next word
-local function motion_word_end()
-  local d = doc()
-  if not d then return 1, 1 end
-  local line, col = d:get_selection()
-  local n = math.max(1, vim.count)
-  for _ = 1, n do
-    local text = d.lines[line]
-    if not text then return d:sanitize_position(line, col) end
-    local i = col
-    if i <= #text and is_word_char(text:sub(i, i)) then
-      while i <= #text and is_word_char(text:sub(i, i)) do
-        i = i + 1
-      end
-      col = math.max(i - 1, col)
-    else
-      while i <= #text and not is_word_char(text:sub(i, i)) do
-        i = i + 1
-      end
-      if i <= #text then
-        while i <= #text and is_word_char(text:sub(i, i)) do
-          i = i + 1
-        end
-        col = i - 1
-      else
-        if line < #d.lines then
-          line = line + 1
-          col = 1
-        end
-      end
-    end
-  end
-  return d:sanitize_position(line, col)
-end
-
--- Custom ge motion: move to end of previous word
-local function motion_word_end_backward()
-  local d = doc()
-  if not d then return 1, 1 end
-  local line, col = d:get_selection()
-  local n = math.max(1, vim.count)
-  for _ = 1, n do
-    local i = col - 1
-    local text = d.lines[line]
-    while i >= 1 and not is_word_char(text:sub(i, i)) do
-      i = i - 1
-    end
-    while i >= 1 and is_word_char(text:sub(i, i)) do
-      i = i - 1
-    end
-    col = i + 1
-    if col < 1 then
-      if line > 1 then
-        line = line - 1
-        text = d.lines[line]
-        i = #text
-        while i >= 1 and not is_word_char(text:sub(i, i)) do
-          i = i - 1
-        end
-        while i >= 1 and is_word_char(text:sub(i, i)) do
-          i = i - 1
-        end
-        col = i + 1
-      else
-        col = 1
-      end
-    end
-  end
-  return d:sanitize_position(line, col)
-end
-
--- Eval a motion key to (line, col)
-local function eval_motion(key)
-  local d = doc()
-  local v = dv()
-  if not d or not v then return end
-
-  -- standard translate functions
-  local map = {
-    h = translate.previous_char,
-    l = translate.next_char,
-    j = translate.next_line,
-    k = translate.previous_line,
-    b = translate.previous_word_start,
-    ["0"] = translate.start_of_line,
-    ["$"] = translate.end_of_line,
-    ["{"] = translate.previous_block_start,
-    ["}"] = translate.next_block_end,
-    gg = translate.start_of_doc,
-    G = translate.end_of_doc,
-  }
-
-  -- motions that need special handling
-  if key == "w" then
-    if vim.pending_op == "change" then
-      -- cw is treated as ce
-      return apply_motion(translate.next_word_end, v)
-    end
-    return motion_word_forward()
-  elseif key == "e" then
-    return motion_word_end()
-  elseif key == "ge" then
-    return motion_word_end_backward()
-  elseif key == "f" or key == "F" or key == "t" or key == "T" then
-    -- these require a follow-up key; handled by pending_key
-    return
-  elseif map[key] then
-    return apply_motion(map[key], v)
-  end
-end
-
--- f/F/t/T character search
-local function motion_char_search(key, ch)
-  local d = doc()
-  if not d or not ch then return end
-  local line, col = d:get_selection()
-  local text = d.lines[line] or ""
-  local n = math.max(1, vim.count)
-  local found = 0
-
-  if key == "f" or key == "t" then
-    for i = col + 1, #text do
-      if text:sub(i, i) == ch then
-        found = found + 1
-        if found >= n then
-          col = (key == "t") and math.max(i - 1, 1) or i
-          break
-        end
-      end
-    end
-  else -- F or T
-    for i = col - 1, 1, -1 do
-      if text:sub(i, i) == ch then
-        found = found + 1
-        if found >= n then
-          col = (key == "T") and math.min(i + 1, #text) or i
-          break
-        end
-      end
-    end
-  end
-  return d:sanitize_position(line, col)
-end
-
--- % bracket matching
-local function motion_match_bracket()
-  local d = doc()
-  if not d then return end
-  local line, col = d:get_selection()
-  local ch = d:get_char(line, col)
-  local pairs_map = {
-    ["("] = ")",
-    [")"] = "(",
-    ["["] = "]",
-    ["]"] = "[",
-    ["{"] = "}",
-    ["}"] = "{"
-  }
-  local match = pairs_map[ch]
-  if not match then return end
-
-  local dir = ({ ["("] = 1, ["["] = 1, ["{"] = 1 })[ch] and 1 or -1
-  local depth = 0
-  local text = d.lines[line]
-
-  if dir == 1 then
-    for i = col, #text * #d.lines do -- search forward
-      local l2 = line
-      local t = d.lines[l2]
-      if not t then break end
-      for j = (l2 == line) and col or 1, #t do
-        local c = t:sub(j, j)
-        if c == ch then
-          depth = depth + 1
-        elseif c == match then
-          depth = depth - 1
-        end
-        if depth == 0 then return l2, j end
-      end
-      line = line + 1
-      col = 1
-    end
-  else
-    for i = col, 1, -1 do -- search backward
-      local l2 = line
-      local t = d.lines[l2]
-      if not t then break end
-      for j = (l2 == line) and col or #t, 1, -1 do
-        local c = t:sub(j, j)
-        if c == ch then
-          depth = depth + 1
-        elseif c == match then
-          depth = depth - 1
-        end
-        if depth == 0 then return l2, j end
-      end
-      line = line - 1
-      if line < 1 then break end
-      col = #d.lines[line]
-    end
-  end
+  local view = dv()
+  return view and view.doc
 end
 
 -- ---------------------------------------------------------------------------
--- Update Status on StatusView
+-- Basic helpers
+-- ---------------------------------------------------------------------------
+
+local function line_text(d, line)
+  return d.lines[line] or ""
+end
+
+local function line_normal_end_col(d, line)
+  local text = line_text(d, line)
+  local col = #text
+  if text:sub(-1) == "\n" then
+    col = col - 1
+  end
+  return math.max(1, col)
+end
+
+local function line_insert_end_col(d, line)
+  local text = line_text(d, line)
+  if text == "" then return 1 end
+  return #text
+end
+
+local function first_nonblank_col(d, line)
+  return line_text(d, line):find("%S") or 1
+end
+
+local function sanitize_normal_position(d, line, col)
+  line, col = d:sanitize_position(line, col)
+  return line, common.clamp(col, 1, line_normal_end_col(d, line))
+end
+
+local function set_cursor(d, line, col, keep_insert_col)
+  d = d or doc()
+  if not d then return end
+
+  if keep_insert_col then
+    line, col = d:sanitize_position(line, col)
+  else
+    line, col = sanitize_normal_position(d, line, col)
+  end
+
+  d:set_selection(line, col)
+
+  local view = dv()
+  if view and view.scroll_to_make_visible then
+    view:scroll_to_make_visible(line, col)
+  end
+end
+
+local function clear_count()
+  vim.count = 0
+  vim.count_str = ""
+end
+
+local function clear_pending()
+  vim.pending_op = nil
+  vim.pending_op_count = nil
+  vim.pending_key = nil
+end
+
+local function effective_count()
+  local c = (vim.count > 0) and vim.count or 1
+  if vim.pending_op then
+    return c * (vim.pending_op_count or 1)
+  end
+  return c
+end
+
+local function char_class(ch)
+  if not ch or ch == "" then return "space" end
+  if ch:match("%s") then return "space" end
+  if ch:match("[%w_]") then return "word" end
+  return "punct"
+end
+
+local function sort_positions(l1, c1, l2, c2)
+  if l1 > l2 or (l1 == l2 and c1 > c2) then
+    return l2, c2, l1, c1
+  end
+  return l1, c1, l2, c2
+end
+
+local function motion(line, col, opts)
+  opts = opts or {}
+  return {
+    line = line,
+    col = col,
+    inclusive = opts.inclusive or false,
+    linewise = opts.linewise or false,
+  }
+end
+
+-- ---------------------------------------------------------------------------
+-- Status
 -- ---------------------------------------------------------------------------
 
 local mode_colors = {
@@ -314,6 +212,7 @@ local mode_colors = {
   insert      = { common.color "#6aaf6a" },
   visual      = { common.color "#d4a054" },
   visual_line = { common.color "#d4a054" },
+  command     = { common.color "#c678dd" },
 }
 
 local mode_labels = {
@@ -321,15 +220,14 @@ local mode_labels = {
   insert      = " INSERT ",
   visual      = " VISUAL ",
   visual_line = " V-LINE ",
+  command     = " COMMAND ",
 }
 
 local function update_status_mode()
   local color = mode_colors[vim.mode] or style.text
-  local label = mode_labels[vim.mode] or (" " .. vim.mode:upper() .. " ")
+  local label = mode_labels[vim.mode] or (" " .. tostring(vim.mode):upper() .. " ")
 
-  local left = {
-    color, style.font, label
-  }
+  local left = { color, style.font, label }
 
   if vim.pending_op then
     table.insert(left, style.dim)
@@ -339,29 +237,41 @@ local function update_status_mode()
     table.insert(left, "-- " .. vim.pending_op:upper() .. " --")
   end
 
+  if vim.count_str ~= "" then
+    table.insert(left, style.dim)
+    table.insert(left, style.font)
+    table.insert(left, StatusView.separator2)
+    table.insert(left, style.text)
+    table.insert(left, vim.count_str)
+  end
+
   core.status_view:set_extra_items(left, nil)
 end
 
 -- ---------------------------------------------------------------------------
--- Mode management
+-- Mode transitions
 -- ---------------------------------------------------------------------------
 
-local function set_mode(m)
-  vim.mode = m
-  vim.pending_op = nil
-  vim.count = 0
-  vim.count_str = ""
+local function set_mode(mode)
+  vim.mode = mode
+  clear_count()
+  clear_pending()
   update_status_mode()
   core.redraw = true
 end
 
-local function enter_normal()
+local function enter_normal(from_insert)
+  command_prompt_active = false
+  vim.command_target_view = nil
   set_mode("normal")
-  -- collapse selection to cursor (vim doesn't keep selection in normal mode)
+
   local d = doc()
   if d then
     local line, col = d:get_selection()
-    d:set_selection(line, col)
+    if from_insert and col > 1 then
+      col = col - 1
+    end
+    set_cursor(d, line, col, false)
   end
 end
 
@@ -373,201 +283,712 @@ local function enter_visual(line_mode)
   set_mode(line_mode and "visual_line" or "visual")
 end
 
-local function enter_command()
+local function enter_command_prompt(label, on_submit)
+  local target = dv()
+  if not target then
+    return false
+  end
+
+  vim.command_target_view = target
   command_prompt_active = true
-  core.command_view:enter(":", function(text)
+  vim.mode = "command"
+  clear_count()
+  clear_pending()
+  update_status_mode()
+
+  core.command_view:enter(label, function(text, item)
     command_prompt_active = false
-    vim_exec_command(text)
-    enter_normal()
+    on_submit(text, item, target)
+    if vim.mode ~= "insert" then
+      enter_normal(false)
+    end
   end, nil, function()
     command_prompt_active = false
-    enter_normal()
+    enter_normal(false)
   end)
+
+  return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Motions
+-- ---------------------------------------------------------------------------
+
+local function move_h()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+
+  for _ = 1, effective_count() do
+    line, col = translate.previous_char(d, line, col)
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col)
+end
+
+local function move_l()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+
+  for _ = 1, effective_count() do
+    if col < line_normal_end_col(d, line) then
+      line, col = translate.next_char(d, line, col)
+    end
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col)
+end
+
+local function move_j()
+  local d = doc()
+  local view = dv()
+  if not d or not view or not view_translate.next_line then return end
+
+  local line, col = d:get_selection()
+  for _ = 1, effective_count() do
+    line, col = view_translate.next_line(d, line, col, view)
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col, { linewise = vim.pending_op ~= nil })
+end
+
+local function move_k()
+  local d = doc()
+  local view = dv()
+  if not d or not view or not view_translate.previous_line then return end
+
+  local line, col = d:get_selection()
+  for _ = 1, effective_count() do
+    line, col = view_translate.previous_line(d, line, col, view)
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col, { linewise = vim.pending_op ~= nil })
+end
+
+local function move_0()
+  local d = doc()
+  if not d then return end
+  local line = d:get_selection()
+  return motion(line, 1)
+end
+
+local function move_caret()
+  local d = doc()
+  if not d then return end
+  local line = d:get_selection()
+  return motion(line, first_nonblank_col(d, line))
+end
+
+local function move_dollar()
+  local d = doc()
+  if not d then return end
+  local line = d:get_selection()
+  local target = common.clamp(line + effective_count() - 1, 1, #d.lines)
+  return motion(target, line_normal_end_col(d, target), { inclusive = true })
+end
+
+local function move_gg()
+  local d = doc()
+  if not d then return end
+  local target = (vim.count > 0) and common.clamp(vim.count, 1, #d.lines) or 1
+  return motion(target, first_nonblank_col(d, target), { linewise = vim.pending_op ~= nil })
+end
+
+local function move_G()
+  local d = doc()
+  if not d then return end
+  local target = (vim.count > 0) and common.clamp(vim.count, 1, #d.lines) or #d.lines
+  return motion(target, first_nonblank_col(d, target), { linewise = vim.pending_op ~= nil })
+end
+
+local function move_block_prev()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+  line, col = translate.previous_block_start(d, line, col)
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col, { linewise = vim.pending_op ~= nil })
+end
+
+local function move_block_next()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+  line, col = translate.next_block_end(d, line, col)
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col, { linewise = vim.pending_op ~= nil })
+end
+
+local function move_w()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+
+  for _ = 1, effective_count() do
+    local ch = d:get_char(line, col)
+    local klass = char_class(ch)
+
+    while true do
+      local l2, c2 = translate.next_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      line, col = l2, c2
+      local next_class = char_class(d:get_char(line, col))
+
+      if klass == "space" then
+        if next_class ~= "space" then
+          break
+        end
+      else
+        if next_class ~= klass then
+          while char_class(d:get_char(line, col)) == "space" do
+            local l3, c3 = translate.next_char(d, line, col)
+            if l3 == line and c3 == col then break end
+            line, col = l3, c3
+          end
+          break
+        end
+      end
+    end
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col)
+end
+
+local function move_e()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+
+  for _ = 1, effective_count() do
+    local klass = char_class(d:get_char(line, col))
+
+    while klass == "space" do
+      local l2, c2 = translate.next_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      line, col = l2, c2
+      klass = char_class(d:get_char(line, col))
+    end
+
+    while true do
+      local l2, c2 = translate.next_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      local next_class = char_class(d:get_char(l2, c2))
+      if next_class ~= klass then break end
+      line, col = l2, c2
+    end
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col, { inclusive = true })
+end
+
+local function move_b()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+
+  for _ = 1, effective_count() do
+    line, col = translate.previous_char(d, line, col)
+
+    while char_class(d:get_char(line, col)) == "space" do
+      local l2, c2 = translate.previous_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      line, col = l2, c2
+    end
+
+    local klass = char_class(d:get_char(line, col))
+    while true do
+      local l2, c2 = translate.previous_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      if char_class(d:get_char(l2, c2)) ~= klass then break end
+      line, col = l2, c2
+    end
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col)
+end
+
+local function move_ge()
+  local d = doc()
+  if not d then return end
+  local line, col = d:get_selection()
+
+  for _ = 1, effective_count() do
+    line, col = translate.previous_char(d, line, col)
+
+    while char_class(d:get_char(line, col)) == "space" do
+      local l2, c2 = translate.previous_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      line, col = l2, c2
+    end
+
+    local klass = char_class(d:get_char(line, col))
+    while true do
+      local l2, c2 = translate.previous_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      if char_class(d:get_char(l2, c2)) ~= klass then break end
+      line, col = l2, c2
+    end
+
+    while true do
+      local l2, c2 = translate.next_char(d, line, col)
+      if l2 == line and c2 == col then break end
+      if char_class(d:get_char(l2, c2)) ~= klass then break end
+      line, col = l2, c2
+    end
+  end
+
+  line, col = sanitize_normal_position(d, line, col)
+  return motion(line, col, { inclusive = true })
+end
+
+local function move_match_bracket()
+  local d = doc()
+  if not d then return end
+
+  local line, col = d:get_selection()
+  local ch = d:get_char(line, col)
+  local match = ({
+    ["("] = ")",
+    [")"] = "(",
+    ["["] = "]",
+    ["]"] = "[",
+    ["{"] = "}",
+    ["}"] = "{",
+  })[ch]
+
+  if not match then return end
+
+  local dir = ({ ["("] = 1, ["["] = 1, ["{"] = 1 })[ch] and 1 or -1
+  local depth = 0
+
+  if dir == 1 then
+    for l = line, #d.lines do
+      local text = line_text(d, l)
+      local start_col = (l == line) and col or 1
+      for j = start_col, #text do
+        local c = text:sub(j, j)
+        if c == ch then depth = depth + 1 end
+        if c == match then depth = depth - 1 end
+        if depth == 0 then
+          l, j = sanitize_normal_position(d, l, j)
+          return motion(l, j)
+        end
+      end
+    end
+  else
+    for l = line, 1, -1 do
+      local text = line_text(d, l)
+      local start_col = (l == line) and col or #text
+      for j = start_col, 1, -1 do
+        local c = text:sub(j, j)
+        if c == ch then depth = depth + 1 end
+        if c == match then depth = depth - 1 end
+        if depth == 0 then
+          l, j = sanitize_normal_position(d, l, j)
+          return motion(l, j)
+        end
+      end
+    end
+  end
+end
+
+local function move_char_find(kind, target)
+  local d = doc()
+  if not d or not target or target == "" then return end
+
+  local line, col = d:get_selection()
+  local text = line_text(d, line)
+  local found = 0
+
+  if kind == "f" or kind == "t" then
+    for i = col + 1, #text do
+      if text:sub(i, i) == target then
+        found = found + 1
+        if found >= effective_count() then
+          local c = (kind == "t") and math.max(i - 1, 1) or i
+          line, c = sanitize_normal_position(d, line, c)
+          return motion(line, c, { inclusive = (kind == "f") })
+        end
+      end
+    end
+  else
+    for i = col - 1, 1, -1 do
+      if text:sub(i, i) == target then
+        found = found + 1
+        if found >= effective_count() then
+          local c = (kind == "T") and math.min(i + 1, line_normal_end_col(d, line)) or i
+          line, c = sanitize_normal_position(d, line, c)
+          return motion(line, c, { inclusive = (kind == "F") })
+        end
+      end
+    end
+  end
+end
+
+local function eval_motion(ch)
+  if ch == "h" then return move_h() end
+  if ch == "j" then return move_j() end
+  if ch == "k" then return move_k() end
+  if ch == "l" then return move_l() end
+  if ch == "0" then return move_0() end
+  if ch == "^" then return move_caret() end
+  if ch == "$" then return move_dollar() end
+  if ch == "w" then
+    if vim.pending_op == "change" then
+      return move_e()
+    end
+    return move_w()
+  end
+  if ch == "e" then return move_e() end
+  if ch == "b" then return move_b() end
+  if ch == "{" then return move_block_prev() end
+  if ch == "}" then return move_block_next() end
+  if ch == "G" then return move_G() end
+  if ch == "%" then return move_match_bracket() end
+end
+
+-- ---------------------------------------------------------------------------
+-- Search
+-- ---------------------------------------------------------------------------
+
+local function search_find_backward(d, line, col, text, opt)
+  opt = opt or {}
+  local patt = text
+  local plain = not opt.pattern
+
+  if opt.no_case and plain then
+    patt = patt:lower()
+  end
+
+  local function find_last_in_line(s, limit)
+    local source = s
+    if opt.no_case then
+      source = source:lower()
+    end
+
+    local init = 1
+    local best_s, best_e
+
+    while true do
+      local s1, e1 = source:find(patt, init, plain)
+      if not s1 or s1 >= limit then break end
+      best_s, best_e = s1, e1 + 1
+      init = s1 + 1
+    end
+
+    return best_s, best_e
+  end
+
+  for l = line, 1, -1 do
+    local limit = (l == line) and col or math.huge
+    local s1, e1 = find_last_in_line(line_text(d, l), limit)
+    if s1 then
+      return l, s1, l, e1
+    end
+  end
+
+  if opt.wrap then
+    for l = #d.lines, line, -1 do
+      local limit = (l == line) and col or math.huge
+      local s1, e1 = find_last_in_line(line_text(d, l), limit)
+      if s1 then
+        return l, s1, l, e1
+      end
+    end
+  end
+end
+
+local function perform_search(forward, text, opt)
+  local d = doc()
+  if not d or not text or text == "" then return end
+
+  local line, col = d:get_selection()
+  local rl, rc
+
+  if forward then
+    local sl, sc = d:position_offset(line, col, 1)
+    rl, rc = search.find(d, sl, sc, text, opt)
+  else
+    rl, rc = search_find_backward(d, line, col, text, opt)
+  end
+
+  if rl then
+    set_cursor(d, rl, rc, false)
+    vim.last_search = {
+      text = text,
+      forward = forward,
+      pattern = opt and opt.pattern or false,
+      no_case = opt and opt.no_case or false,
+    }
+  else
+    core.log("Pattern not found: %s", text)
+  end
+end
+
+local function repeat_search(same_direction)
+  local s = vim.last_search
+  if not s then return true end
+
+  local forward = same_direction and s.forward or not s.forward
+  perform_search(forward, s.text, {
+    wrap = true,
+    pattern = s.pattern,
+    no_case = s.no_case,
+  })
+  return true
+end
+
+local function search_current_word(forward)
+  local d = doc()
+  if not d then return true end
+
+  local line, col = d:get_selection()
+  if char_class(d:get_char(line, col)) ~= "word" then
+    return true
+  end
+
+  local sl, sc = translate.start_of_word(d, line, col)
+  local el, ec = translate.end_of_word(d, line, col)
+  local l2, c2 = d:position_offset(el, ec, 1)
+  local word = d:get_text(sl, sc, l2, c2)
+  perform_search(forward, word, { wrap = true, pattern = false, no_case = false })
+  return true
 end
 
 -- ---------------------------------------------------------------------------
 -- Operators
 -- ---------------------------------------------------------------------------
 
-local get_range
-local sort_positions
-
--- Get text range for an operator + motion
-function get_range(motion_line, motion_col)
-  local d = doc()
-  local line, col = d:get_selection()
-  return sort_positions(line, col, motion_line, motion_col)
-end
-
-function sort_positions(l1, c1, l2, c2)
-  if l1 > l2 or (l1 == l2 and c1 > c2) then
-    return l2, c2, l1, c1
+local function linewise_end(d, last)
+  if last < #d.lines then
+    return last + 1, 1
   end
-  return l1, c1, l2, c2
+  return last, line_insert_end_col(d, last)
 end
 
--- Delete text in range, return deleted text
-local function delete_range(d, l1, c1, l2, c2)
-  local text = d:get_text(l1, c1, l2, c2)
-  d:remove(l1, c1, l2, c2)
-  cursor(d, l1, c1)
-  return text
-end
-
--- Apply operator to a motion result
-local function apply_operator(op, ml, mc)
+local function apply_operator_to_motion(op, m)
   local d = doc()
-  if not d then return end
-  local line, col = d:get_selection()
-  local l1, c1, l2, c2 = sort_positions(line, col, ml, mc)
+  if not d or not m then return end
 
-  if op == "delete" then
-    local text = delete_range(d, l1, c1, l2, c2)
+  local line, col = d:get_selection()
+
+  if m.linewise then
+    local first = math.min(line, m.line)
+    local last = math.max(line, m.line)
+    local end_line, end_col = linewise_end(d, last)
+    local text = d:get_text(first, 1, end_line, end_col)
+
+    if op == "delete" or op == "change" then
+      d:remove(first, 1, end_line, end_col)
+      system.set_clipboard(text)
+      set_cursor(d, math.min(first, #d.lines), 1, false)
+      if op == "change" then enter_insert() end
+    elseif op == "yank" then
+      system.set_clipboard(text)
+      set_cursor(d, first, 1, false)
+    end
+    return
+  end
+
+  local l1, c1 = line, col
+  local l2, c2 = m.line, m.col
+
+  if m.inclusive then
+    l2, c2 = d:position_offset(l2, c2, 1)
+  end
+
+  l1, c1, l2, c2 = sort_positions(l1, c1, l2, c2)
+
+  if op == "delete" or op == "change" then
+    local text = d:get_text(l1, c1, l2, c2)
+    d:remove(l1, c1, l2, c2)
     system.set_clipboard(text)
+    set_cursor(d, l1, c1, false)
+    if op == "change" then enter_insert() end
   elseif op == "yank" then
     local text = d:get_text(l1, c1, l2, c2)
     system.set_clipboard(text)
-    cursor(d, l1, l2 == l1 and c1 or c2)
-  elseif op == "change" then
-    local text = delete_range(d, l1, c1, l2, c2)
-    system.set_clipboard(text)
-    enter_insert()
+    set_cursor(d, l1, c1, false)
   end
 end
 
--- Line-based operators (dd, yy, cc)
-local function apply_line_operator(op)
+local function apply_line_operator(op, count)
   local d = doc()
   if not d then return end
-  local line, col = d:get_selection()
-  local n = math.max(1, vim.count)
+
+  local line = d:get_selection()
+  local n = math.max(1, count or 1)
   local last = math.min(line + n - 1, #d.lines)
-  local last_text = d.lines[last]
-  local end_col = #last_text + 1
-  local has_newline = last_text:sub(-1) == "\n"
-  if not has_newline and last < #d.lines then
-    end_col = 1 -- include newline from next line
-    last = last + 1
-  end
+  local end_line, end_col = linewise_end(d, last)
+  local text = d:get_text(line, 1, end_line, end_col)
 
-  if op == "delete" then
-    local text = d:get_text(line, 1, last, math.huge)
-    d:remove(line, 1, last, math.min(end_col, #d.lines[last] + 1))
+  if op == "delete" or op == "change" then
+    d:remove(line, 1, end_line, end_col)
     system.set_clipboard(text)
-    cursor(d, math.min(line, #d.lines), 1)
+    set_cursor(d, math.min(line, #d.lines), 1, false)
+    if op == "change" then enter_insert() end
   elseif op == "yank" then
-    local text = d:get_text(line, 1, last, math.huge)
     system.set_clipboard(text)
-    cursor(d, line, 1)
-  elseif op == "change" then
-    local text = d:get_text(line, 1, last, math.huge)
-    d:remove(line, 1, last, math.min(end_col, #d.lines[last] + 1))
-    system.set_clipboard(text)
-    cursor(d, line, 1)
-    enter_insert()
+    set_cursor(d, line, 1, false)
   end
 end
 
 -- ---------------------------------------------------------------------------
--- Visual mode selection management
+-- Visual mode helpers
 -- ---------------------------------------------------------------------------
 
-local function update_visual_selection(ml, mc)
+local function update_visual_selection(m)
+  local d = doc()
+  if not d or not m then return end
+
+  local a_line, a_col = d:get_selection()
+  if vim.mode == "visual_line" then
+    d:set_selection(a_line, 1, m.line, line_insert_end_col(d, m.line))
+  else
+    d:set_selection(a_line, a_col, m.line, m.col)
+  end
+end
+
+local function swap_visual_ends()
   local d = doc()
   if not d then return end
-  if vim.mode == "visual_line" then
-    -- expand to full lines
-    local _, _, line2, col2 = d:get_selection()
-    d:set_selection(ml, 1, mc, math.huge)
-  else
-    local line, col = d:get_selection()
-    d:set_selection(line, col, ml, mc)
-  end
+  local l1, c1, l2, c2 = d:get_selection()
+  d:set_selection(l2, c2, l1, c1)
 end
 
 local function get_visual_text()
   local d = doc()
   if not d then return "" end
-  local l1, c1, l2, c2, swap = d:get_selection(true)
+
+  local l1, c1, l2, c2 = d:get_selection(true)
+
   if vim.mode == "visual_line" then
-    l1, c1, l2, c2 = l1, 1, l2, #d.lines[l2]
+    local end_line, end_col = linewise_end(d, l2)
+    return d:get_text(l1, 1, end_line, end_col)
   end
-  return d:get_text(l1, c1, l2, c2 + 1)
+
+  l2, c2 = d:position_offset(l2, c2, 1)
+  return d:get_text(l1, c1, l2, c2)
 end
 
 local function delete_visual()
   local d = doc()
   if not d then return "" end
+
   local l1, c1, l2, c2 = d:get_selection(true)
+
   if vim.mode == "visual_line" then
-    local last = l2
-    if last < #d.lines then
-      last = last + 1
-      c2 = 1
-    else
-      c2 = #d.lines[l2] + 1
-    end
-    local text = d:get_text(l1, 1, l2, math.huge)
-    d:remove(l1, 1, last, 1)
-    cursor(d, math.min(l1, #d.lines), 1)
-    return text
-  else
-    c2 = c2 + 1
-    local text = d:get_text(l1, c1, l2, c2)
-    d:remove(l1, c1, l2, c2)
-    cursor(d, l1, c1)
+    local end_line, end_col = linewise_end(d, l2)
+    local text = d:get_text(l1, 1, end_line, end_col)
+    d:remove(l1, 1, end_line, end_col)
+    set_cursor(d, math.min(l1, #d.lines), 1, false)
     return text
   end
+
+  l2, c2 = d:position_offset(l2, c2, 1)
+  local text = d:get_text(l1, c1, l2, c2)
+  d:remove(l1, c1, l2, c2)
+  set_cursor(d, l1, c1, false)
+  return text
 end
 
 -- ---------------------------------------------------------------------------
--- Insert mode helpers
+-- Insert helpers
 -- ---------------------------------------------------------------------------
 
-local function insert_at(mode)
+local function insert_at(kind)
   local d = doc()
   if not d then return end
-  local line, col = d:get_selection()
-  local text = d.lines[line] or ""
 
-  if mode == "i" then
-    -- insert before cursor (already correct position)
-  elseif mode == "a" then
-    if col < #text then
-      cursor(d, line, col + 1)
-    end
-  elseif mode == "I" then
-    local first = text:find("%S") or 1
-    cursor(d, line, first)
-  elseif mode == "A" then
-    local end_col = #text
-    if text:sub(-1) == "\n" then end_col = end_col - 1 end
-    cursor(d, line, end_col + 1)
-  elseif mode == "o" then
-    local indent = text:match("^(%s*)")
-    local end_col = #text
-    if text:sub(-1) == "\n" then end_col = end_col - 1 end
-    d:insert(line, end_col + 1, "\n" .. indent)
-    cursor(d, line + 1, #indent + 1)
-  elseif mode == "O" then
-    local indent = text:match("^(%s*)")
+  local line, col = d:get_selection()
+
+  if kind == "i" then
+    -- no-op
+  elseif kind == "a" then
+    col = math.min(col + 1, line_insert_end_col(d, line))
+  elseif kind == "I" then
+    col = first_nonblank_col(d, line)
+  elseif kind == "A" then
+    col = line_insert_end_col(d, line)
+  elseif kind == "o" then
+    local indent = line_text(d, line):match("^(%s*)") or ""
+    d:insert(line, line_insert_end_col(d, line), "\n" .. indent)
+    line, col = line + 1, #indent + 1
+  elseif kind == "O" then
+    local indent = line_text(d, line):match("^(%s*)") or ""
     d:insert(line, 1, indent .. "\n")
-    cursor(d, line, #indent + 1)
+    col = #indent + 1
   end
+
+  set_cursor(d, line, col, true)
   enter_insert()
 end
 
+local function paste(text, before)
+  local d = doc()
+  if not d or not text or text == "" then return end
+
+  local line, col = d:get_selection()
+  local n = math.max(1, vim.count)
+
+  if text:sub(-1) == "\n" then
+    local insert_line = before and line or math.min(line + 1, #d.lines)
+    for _ = 1, n do
+      d:insert(insert_line, 1, text)
+      if not before then
+        insert_line = insert_line + 1
+      end
+    end
+    set_cursor(d, insert_line, 1, false)
+  else
+    local insert_col = before and col or math.min(col + 1, line_insert_end_col(d, line))
+    for _ = 1, n do
+      d:insert(line, insert_col, text)
+      insert_col = insert_col + #text
+    end
+    if before then
+      set_cursor(d, line, col, false)
+    else
+      set_cursor(d, line, insert_col - 1, false)
+    end
+  end
+end
+
+local function substitute_chars()
+  local d = doc()
+  if not d then return true end
+
+  local line, col = d:get_selection()
+  local n = math.max(1, vim.count)
+  local last = math.min(col + n - 1, line_normal_end_col(d, line))
+
+  if last >= col then
+    system.set_clipboard(d:get_text(line, col, line, last + 1))
+    d:remove(line, col, line, last + 1)
+    set_cursor(d, line, col, true)
+    enter_insert()
+  end
+
+  clear_count()
+  return true
+end
+
 -- ---------------------------------------------------------------------------
--- Vim command-line execution
+-- Commands
 -- ---------------------------------------------------------------------------
 
-local vim_exec_command
-
-function vim_exec_command(text)
+local function vim_exec_command(text)
   local d = doc()
   if not d then return end
 
-  -- line range: %s/pattern/repl/flags  (substitute)
   if text:match("^%%s/") or text:match("^s/") then
     local pat, repl, flags = text:match("^%%?s/(.-)/(.-)/(%a*)")
     if pat then
@@ -587,38 +1008,29 @@ function vim_exec_command(text)
     return
   end
 
-  -- :w  save
   if text == "w" or text == "write" then
     command.perform("doc:save")
     return
   end
 
-  -- :q  close
-  if text == "q" or text == "quit" then
+  if text == "q" or text == "quit" or text == "q!" then
     command.perform("root:close")
     return
   end
 
-  -- :wq  save and close
   if text == "wq" then
     command.perform("doc:save")
     command.perform("root:close")
     return
   end
 
-  -- :q!  force close
-  if text == "q!" then
-    -- close without saving: reset doc then close
-    command.perform("root:close")
-    return
-  end
-
-  -- :number  go to line
   local num = tonumber(text)
   if num then
-    cursor(d, num, 1)
-    local v = dv()
-    if v then v:scroll_to_line(num, false, true) end
+    set_cursor(d, num, 1, false)
+    local view = dv()
+    if view and view.scroll_to_line then
+      view:scroll_to_line(num, false, true)
+    end
     return
   end
 
@@ -626,469 +1038,466 @@ function vim_exec_command(text)
 end
 
 -- ---------------------------------------------------------------------------
--- Key handling
+-- Dispatch helpers
 -- ---------------------------------------------------------------------------
 
-local pending_key = nil -- waiting for argument (f, F, t, T, g, etc.)
-
-local function handle_key(key)
-  core.log("vim key=%s mode=%s active=%s",
-    tostring(key),
-    tostring(vim.mode),
-    core.active_view and core.active_view:get_name() or "nil")
-  -- escape always returns to normal mode
-  if key == "escape" then
-    enter_normal()
-    return true
-  end
-
-  -- while not in insert mode, swallow modified shortcuts unless you
-  -- explicitly want to support them
-  if vim.mode ~= "insert" and (keymap.modkeys.ctrl or keymap.modkeys.alt or keymap.modkeys.super) then
-    return true
-  end
-
+local function consume_motion(m)
   local d = doc()
-  local v = dv()
-  if not d or not v then return false end
+  if not d or not m then return true end
 
-  -- enter command mode
-  if key == ":" then
-    enter_command()
+  if vim.mode == "visual" or vim.mode == "visual_line" then
+    update_visual_selection(m)
+  else
+    set_cursor(d, m.line, m.col, false)
+  end
+
+  clear_count()
+  update_status_mode()
+  return true
+end
+
+local function handle_pending_text(ch)
+  if vim.pending_key == "g" then
+    vim.pending_key = nil
+    if ch == "g" then
+      return consume_motion(move_gg())
+    elseif ch == "e" then
+      return consume_motion(move_ge())
+    end
+    update_status_mode()
     return true
   end
 
-  -- search integration
-  if key == "/" then
-    set_mode("command")
-    core.command_view:enter("Find", function(text)
-      set_mode("normal")
-      local sl, sc = d:get_selection()
-      local search = require "core.doc.search"
-      local rl, rs, _, re = search.find(d, sl, sc + 1, text, { wrap = true })
-      if rl then
-        cursor(d, rl, rs)
-      else
-        core.log("Pattern not found: %s", text)
-      end
-    end, nil, function()
-      set_mode("normal")
+  if vim.pending_key == "f" or vim.pending_key == "F"
+      or vim.pending_key == "t" or vim.pending_key == "T" then
+    local kind = vim.pending_key
+    vim.pending_key = nil
+    vim.last_f = { key = kind, char = ch }
+    update_status_mode()
+    return consume_motion(move_char_find(kind, ch))
+  end
+
+  if vim.pending_key == "r" then
+    local d = doc()
+    vim.pending_key = nil
+    if not d then
+      update_status_mode()
+      return true
+    end
+
+    local line, col = d:get_selection()
+    local n = math.max(1, vim.count)
+    local last = math.min(col + n - 1, line_normal_end_col(d, line))
+    if last >= col then
+      d:remove(line, col, line, last + 1)
+      d:insert(line, col, string.rep(ch, n))
+      set_cursor(d, line, col, false)
+    end
+    clear_count()
+    update_status_mode()
+    return true
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Printable Vim input (textinput)
+-- ---------------------------------------------------------------------------
+
+local function handle_vim_text(ch)
+  local d = doc()
+  if not d or not ch or ch == "" then
+    return false
+  end
+
+  if vim.pending_key then
+    return handle_pending_text(ch)
+  end
+
+  if ch == ":" then
+    enter_command_prompt(":", function(text)
+      vim_exec_command(text)
     end)
     return true
   end
 
-  -- handle pending key argument (from g, f, F, t, T)
-  if pending_key then
-    local pk = pending_key
-    pending_key = nil
-
-    if pk == "g" then
-      if key == "g" then
-        local ml, mc = apply_motion(translate.start_of_doc, v)
-        if vim.mode == "visual" or vim.mode == "visual_line" then
-          update_visual_selection(ml, mc)
-        else
-          cursor(d, ml, mc)
-        end
-      end
-    elseif pk == "f" or pk == "F" or pk == "t" or pk == "T" then
-      vim.last_f = { key = pk, char = key }
-      local ml, mc = motion_char_search(pk, key)
-      if ml then
-        if vim.mode == "visual" or vim.mode == "visual_line" then
-          update_visual_selection(ml, mc)
-        else
-          cursor(d, ml, mc)
-        end
-      end
-    end
+  if ch == "/" then
+    enter_command_prompt("Find", function(text)
+      perform_search(true, text, { wrap = true, pattern = false, no_case = false })
+    end)
     return true
   end
 
-  -- repeat last f/F/t/T
-  if key == ";" and vim.last_f then
-    local ml, mc = motion_char_search(vim.last_f.key, vim.last_f.char)
-    if ml then
-      if vim.mode == "visual" or vim.mode == "visual_line" then
-        update_visual_selection(ml, mc)
-      else
-        cursor(d, ml, mc)
-      end
-    end
+  if ch == "?" then
+    enter_command_prompt("Find Backward", function(text)
+      perform_search(false, text, { wrap = true, pattern = false, no_case = false })
+    end)
     return true
   end
 
-  if key == "," and vim.last_f then
+  if ch == "n" then
+    return repeat_search(true)
+  end
+
+  if ch == "N" then
+    return repeat_search(false)
+  end
+
+  if ch == "*" then
+    return search_current_word(true)
+  end
+
+  if ch == "#" then
+    return search_current_word(false)
+  end
+
+  if ch == ";" and vim.last_f then
+    return consume_motion(move_char_find(vim.last_f.key, vim.last_f.char))
+  end
+
+  if ch == "," and vim.last_f then
     local rev = ({ f = "F", F = "f", t = "T", T = "t" })[vim.last_f.key]
-    local ml, mc = motion_char_search(rev, vim.last_f.char)
-    if ml then
-      if vim.mode == "visual" or vim.mode == "visual_line" then
-        update_visual_selection(ml, mc)
-      else
-        cursor(d, ml, mc)
-      end
-    end
+    return consume_motion(move_char_find(rev, vim.last_f.char))
+  end
+
+  if ch == "g" then
+    vim.pending_key = "g"
+    update_status_mode()
     return true
   end
 
-  -- g prefix: gg, ge
-  if key == "g" then
-    pending_key = "g"
+  if ch == "f" or ch == "F" or ch == "t" or ch == "T" then
+    vim.pending_key = ch
+    update_status_mode()
     return true
   end
 
-  -- f/F/t/T prefix: wait for character
-  if key == "f" or key == "F" or key == "t" or key == "T" then
-    pending_key = key
+  if ch == "r" then
+    vim.pending_key = "r"
+    update_status_mode()
     return true
   end
 
-  -- % bracket match
-  if key == "%" then
-    local ml, mc = motion_match_bracket()
-    if ml then
-      if vim.mode == "visual" or vim.mode == "visual_line" then
-        update_visual_selection(ml, mc)
-      else
-        cursor(d, ml, mc)
-      end
-    end
+  if ch:match("^[1-9]$") or (ch == "0" and vim.count > 0) then
+    vim.count_str = vim.count_str .. ch
+    vim.count = tonumber(vim.count_str) or 0
+    update_status_mode()
     return true
   end
 
-  -- count digits (1-9 start count, 0 is motion only if count > 0)
-  if key:match("^[1-9]$") or (key == "0" and vim.count > 0) then
-    vim.count_str = vim.count_str .. key
-    vim.count = tonumber(vim.count_str)
-    return true
-  end
-
-  -- visual mode
-  if vim.mode == "normal" and key == "v" then
+  if vim.mode == "normal" and ch == "v" then
     enter_visual(false)
     return true
   end
-  if vim.mode == "normal" and key == "V" then
+
+  if vim.mode == "normal" and ch == "V" then
     enter_visual(true)
     return true
   end
 
-  -- exit visual to normal
-  if (vim.mode == "visual" or vim.mode == "visual_line") and key == "escape" then
-    enter_normal()
-    return true
-  end
+  if vim.mode == "visual" or vim.mode == "visual_line" then
+    if ch == "o" then
+      swap_visual_ends()
+      return true
+    end
 
-  -- visual mode operators (d, y, c, x on selection)
-  if (vim.mode == "visual" or vim.mode == "visual_line") then
-    if key == "d" or key == "x" then
-      local text = delete_visual()
-      system.set_clipboard(text)
-      enter_normal()
+    if ch == "d" or ch == "x" then
+      system.set_clipboard(delete_visual())
+      enter_normal(false)
       return true
     end
-    if key == "y" then
-      local text = get_visual_text()
-      system.set_clipboard(text)
-      enter_normal()
+
+    if ch == "y" then
+      system.set_clipboard(get_visual_text())
+      enter_normal(false)
       return true
     end
-    if key == "c" or key == "s" then
-      local text = delete_visual()
-      system.set_clipboard(text)
+
+    if ch == "c" or ch == "s" then
+      system.set_clipboard(delete_visual())
       enter_insert()
       return true
     end
-    if key == "p" or key == "P" then
+
+    if ch == "p" or ch == "P" then
       local text = system.get_clipboard()
       if text then
-        local deleted = delete_visual()
-        d:insert(text)
+        delete_visual()
+        paste(text, ch == "P")
       end
-      enter_normal()
-      return true
-    end
-    -- visual motions: move selection end
-    local ml, mc = eval_motion(key)
-    if ml then
-      update_visual_selection(ml, mc)
-      return true
-    end
-    return true -- swallow unknown keys in visual mode
-  end
-
-  -- -- NORMAL MODE OPERATORS --
-
-  -- operator pending state
-  if vim.pending_op then
-    local op = vim.pending_op
-    local want_insert = (op == "change")
-
-    -- double key for line operator (dd, yy, cc)
-    if (op == "delete" and key == "d")
-        or (op == "yank" and key == "y")
-        or (op == "change" and key == "c") then
-      apply_line_operator(op)
-      vim.pending_op = nil
-      vim.count = 0
-      vim.count_str = ""
-      update_status_mode()
-      core.redraw = true
+      enter_normal(false)
       return true
     end
 
-    -- apply motion
-    local ml, mc = eval_motion(key)
-    if ml then
-      apply_operator(op, ml, mc)
-      vim.pending_op = nil
-      vim.count = 0
-      vim.count_str = ""
-      if not want_insert then
-        if vim.mode ~= "insert" then -- already in normal or was changed by operator
-          -- stay in normal mode
-        end
-      end
-      return true
+    local m = eval_motion(ch)
+    if m then
+      return consume_motion(m)
     end
 
-    -- unknown key while operator pending: cancel
-    vim.pending_op = nil
     return true
   end
 
-  -- -- NORMAL MODE COMMANDS --
+  if vim.pending_op then
+    local op = vim.pending_op
 
-  -- undo / redo
-  if key == "u" then
+    if (op == "delete" and ch == "d")
+        or (op == "yank" and ch == "y")
+        or (op == "change" and ch == "c") then
+      local total = (vim.pending_op_count or 1) * ((vim.count > 0) and vim.count or 1)
+      apply_line_operator(op, total)
+      clear_count()
+      clear_pending()
+      update_status_mode()
+      return true
+    end
+
+    local m = eval_motion(ch)
+    if m then
+      apply_operator_to_motion(op, m)
+      clear_count()
+      clear_pending()
+      update_status_mode()
+      return true
+    end
+
+    clear_pending()
+    update_status_mode()
+    return true
+  end
+
+  if ch == "u" then
     d:undo()
     return true
   end
-  if key == "U" then
-    -- vim U is "undo all changes on line" - we'll use redo instead
-    d:redo()
-    return true
-  end
-  if key == "r" and keymap.modkeys.ctrl then
-    d:redo()
+
+  if ch == "p" then
+    paste(system.get_clipboard(), false)
+    clear_count()
+    update_status_mode()
     return true
   end
 
-  -- paste
-  if key == "p" then
-    local text = system.get_clipboard()
-    if text then
-      local line, col = d:get_selection()
-      local n = math.max(1, vim.count)
-      if text:sub(-1) == "\n" then
-        -- paste after current line
-        local indent = (d.lines[line] or ""):match("^(%s*)")
-        for _ = 1, n do
-          d:insert(line, #d.lines[line] + 1, text)
-        end
-        cursor(d, line + 1, #indent + 1)
-      else
-        -- paste after cursor
-        for _ = 1, n do
-          d:insert(line, col + 1, text)
-        end
-        cursor(d, line, col + #text)
-      end
-    end
+  if ch == "P" then
+    paste(system.get_clipboard(), true)
+    clear_count()
+    update_status_mode()
     return true
   end
 
-  if key == "P" then
-    local text = system.get_clipboard()
-    if text then
-      local line, col = d:get_selection()
-      local n = math.max(1, vim.count)
-      if text:sub(-1) == "\n" then
-        for _ = 1, n do
-          d:insert(line, 1, text)
-        end
-      else
-        for _ = 1, n do
-          d:insert(line, col, text)
-        end
-        cursor(d, line, col + #text - 1)
-      end
-    end
-    return true
-  end
-
-  -- x = delete char under cursor
-  if key == "x" then
+  if ch == "x" then
     local line, col = d:get_selection()
     local n = math.max(1, vim.count)
-    local text = d.lines[line] or ""
-    local end_col = math.min(col + n, #text)
-    if col <= #text and end_col >= col then
-      local deleted = text:sub(col, end_col)
-      system.set_clipboard(deleted)
-      d:remove(line, col, line, end_col + 1)
-      cursor(d, line, math.min(col, #d.lines[line]))
+    local last = math.min(col + n - 1, line_normal_end_col(d, line))
+    if last >= col then
+      system.set_clipboard(d:get_text(line, col, line, last + 1))
+      d:remove(line, col, line, last + 1)
+      set_cursor(d, line, col, false)
     end
+    clear_count()
+    update_status_mode()
     return true
   end
 
-  -- X = delete char before cursor
-  if key == "X" then
+  if ch == "X" then
     local line, col = d:get_selection()
     local n = math.max(1, vim.count)
     local start_col = math.max(col - n, 1)
     if col > 1 then
-      local text = d.lines[line] or ""
-      local deleted = text:sub(start_col, col - 1)
-      system.set_clipboard(deleted)
+      system.set_clipboard(d:get_text(line, start_col, line, col))
       d:remove(line, start_col, line, col)
-      cursor(d, line, start_col)
+      set_cursor(d, line, start_col, false)
     end
+    clear_count()
+    update_status_mode()
     return true
   end
 
-  -- J = join lines
-  if key == "J" then
-    local line, col = d:get_selection()
+  if ch == "s" then
+    return substitute_chars()
+  end
+
+  if ch == "D" then
+    apply_operator_to_motion("delete", move_dollar())
+    return true
+  end
+
+  if ch == "C" then
+    apply_operator_to_motion("change", move_dollar())
+    return true
+  end
+
+  if ch == "Y" then
+    apply_line_operator("yank", (vim.count > 0) and vim.count or 1)
+    clear_count()
+    update_status_mode()
+    return true
+  end
+
+  if ch == "J" then
+    local line = d:get_selection()
     local n = math.max(1, vim.count)
     for _ = 1, n do
       if line < #d.lines then
-        local text = d.lines[line] or ""
-        local next_text = d.lines[line + 1] or ""
-        -- remove newline and extra spaces
-        local trimmed = text:gsub("\n$", "")
-        local next_trimmed = next_text:gsub("^%s+", " ")
-        d:remove(line, 1, line + 1, #next_text + 1)
-        d:insert(line, 1, trimmed .. next_trimmed)
-        cursor(d, line, #trimmed + 1)
+        local this = line_text(d, line):gsub("\n$", "")
+        local nxt = line_text(d, line + 1):gsub("^%s+", " ")
+        d:remove(line, 1, line + 1, line_insert_end_col(d, line + 1))
+        d:insert(line, 1, this .. nxt)
+        set_cursor(d, line, math.min(#this + 1, line_normal_end_col(d, line)), false)
       end
     end
+    clear_count()
+    update_status_mode()
     return true
   end
 
-  -- ~ = toggle case of char under cursor
-  if key == "~" then
+  if ch == "~" then
     local line, col = d:get_selection()
-    local ch = d:get_char(line, col)
-    if ch and ch:match("%a") then
-      local new_ch = ch:match("%l") and ch:upper() or ch:lower()
+    local c = d:get_char(line, col)
+    if c and c:match("%a") then
+      local new_c = c:match("%l") and c:upper() or c:lower()
       d:remove(line, col, line, col + 1)
-      d:insert(line, col, new_ch)
-      cursor(d, line, col + 1)
+      d:insert(line, col, new_c)
+      set_cursor(d, line, math.min(col + 1, line_normal_end_col(d, line)), false)
     end
     return true
   end
 
-  -- . = repeat last change (basic: re-insert last deleted text)
-  if key == "." then
-    -- simple repeat: paste clipboard
+  if ch == "." then
     local text = system.get_clipboard()
     if text then
-      local line, col = d:get_selection()
-      d:insert(line, col + 1, text)
+      paste(text, false)
     end
     return true
   end
 
-  -- operators: d, y, c, s
-  if key == "d" or key == "y" or key == "c" or key == "s" then
-    local op_map = { d = "delete", y = "yank", c = "change", s = "change" }
-    vim.pending_op = op_map[key]
-    vim.count = 0
-    vim.count_str = ""
+  if ch == "d" or ch == "y" or ch == "c" then
+    vim.pending_op = ({ d = "delete", y = "yank", c = "change" })[ch]
+    vim.pending_op_count = (vim.count > 0) and vim.count or 1
+    clear_count()
+    update_status_mode()
     return true
   end
 
-  -- insert mode entry
-  if key == "i" then
+  if ch == "i" then
     insert_at("i"); return true
   end
-  if key == "a" then
+  if ch == "a" then
     insert_at("a"); return true
   end
-  if key == "I" then
+  if ch == "I" then
     insert_at("I"); return true
   end
-  if key == "A" then
+  if ch == "A" then
     insert_at("A"); return true
   end
-  if key == "o" then
+  if ch == "o" then
     insert_at("o"); return true
   end
-  if key == "O" then
+  if ch == "O" then
     insert_at("O"); return true
   end
-
-  -- R = replace mode (treated as insert)
-  if key == "R" then
-    enter_insert()
-    return true
+  if ch == "R" then
+    enter_insert(); return true
   end
 
-  -- motions in normal mode
-  local ml, mc = eval_motion(key)
-  if ml then
-    cursor(d, ml, mc)
-    vim.count = 0
-    vim.count_str = ""
-    return true
+  local m = eval_motion(ch)
+  if m then
+    return consume_motion(m)
   end
 
-  -- unknown key in normal mode: swallow
   return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Control keys (keypressed)
+-- ---------------------------------------------------------------------------
+
+local function handle_vim_key(key)
+  local d = doc()
+  if not d then
+    return false
+  end
+
+  if key == "escape" then
+    if vim.mode == "insert" then
+      enter_normal(true)
+    else
+      enter_normal(false)
+    end
+    return true
+  end
+
+  if vim.mode ~= "insert" and key == "r" and keymap.modkeys.ctrl then
+    d:redo()
+    return true
+  end
+
+  return false
 end
 
 -- ---------------------------------------------------------------------------
 -- Event interception
 -- ---------------------------------------------------------------------------
 
-local on_event = core.on_event
+if not core.__vim_base_on_event then
+  core.__vim_base_on_event = core.on_event
+end
+
 core.on_event = function(type, ...)
   if command_prompt_active then
-    return on_event(type, ...)
+    return core.__vim_base_on_event(type, ...)
+  end
+
+  if not editor_has_focus() then
+    return core.__vim_base_on_event(type, ...)
   end
 
   if type == "keypressed" then
     local key = ...
+    remember_doc_view(core.active_view)
 
-    if key == "escape" then
-      if command_prompt_active then
-        local res = on_event(type, ...)
-        command_prompt_active = false
-        enter_normal()
-        return res or true
-      end
-      enter_normal()
+    local handled = handle_vim_key(key)
+    if handled then
       return true
     end
 
+    -- Important: let normal key processing continue here so textinput still
+    -- arrives for printable commands and modifier state stays correct.
+    return core.__vim_base_on_event(type, ...)
+  end
+
+  if type == "textinput" then
+    local ch = ...
+
     if vim.mode ~= "insert" then
-      local handled = handle_key(key)
+      local handled = handle_vim_text(ch)
       if handled then
         return true
       end
     end
+
+    return core.__vim_base_on_event(type, ...)
   end
 
-  return on_event(type, ...)
+  return core.__vim_base_on_event(type, ...)
 end
 
 -- ---------------------------------------------------------------------------
--- Override on_text_input as safety net to suppress in non-insert modes
--- (The event interception handles this normally by returning true for
---  keypressed, which suppresses the following textinput. This override is
---  a fallback in case textinput arrives through another path.)
+-- Text input safety net
 -- ---------------------------------------------------------------------------
 
-local root_text_input = RootView.on_text_input
-RootView.on_text_input = function(self, ...)
+if not core.root_view.__vim_base_on_text_input then
+  core.root_view.__vim_base_on_text_input = core.root_view.on_text_input
+end
+
+core.root_view.on_text_input = function(self, ...)
   if command_prompt_active or vim.mode == "insert" then
-    root_text_input(self, ...)
+    return self.__vim_base_on_text_input(self, ...)
   end
 end
 
 -- ---------------------------------------------------------------------------
--- Initialize
+-- Init
 -- ---------------------------------------------------------------------------
 
-core.log_quiet("Vim mode plugin loaded (use Escape for normal mode)")
+update_status_mode()
+core.log_quiet("Vim mode plugin loaded")

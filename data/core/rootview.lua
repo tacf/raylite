@@ -16,7 +16,7 @@ local function draw_text(x, y, color)
   x = x + style.padding.x
   renderer.draw_rect(x, y, math.ceil(1 * SCALE), dh, color)
   local lines = {
-    { fmt = "%s to run a command", cmd = "core:find-command" },
+    { fmt = "%s to run a command",                cmd = "core:find-command" },
     { fmt = "%s to open a file from the project", cmd = "core:find-file" },
   }
   th = style.font:get_height()
@@ -38,8 +38,6 @@ function EmptyView:draw()
   draw_text(x, y, style.dim)
 end
 
-
-
 local Node = Object:extend()
 
 function Node:new(type)
@@ -53,12 +51,10 @@ function Node:new(type)
   end
 end
 
-
 function Node:propagate(fn, ...)
   self.a[fn](self.a, ...)
   self.b[fn](self.b, ...)
 end
-
 
 function Node:on_mouse_moved(x, y, ...)
   self.hovered_tab = self:get_tab_overlapping_point(x, y)
@@ -69,7 +65,6 @@ function Node:on_mouse_moved(x, y, ...)
   end
 end
 
-
 function Node:on_mouse_released(...)
   if self.type == "leaf" then
     self.active_view:on_mouse_released(...)
@@ -78,14 +73,12 @@ function Node:on_mouse_released(...)
   end
 end
 
-
 function Node:consume(node)
   for k, _ in pairs(self) do self[k] = nil end
-  for k, v in pairs(node) do self[k] = v   end
+  for k, v in pairs(node) do self[k] = v end
 end
 
-
-local type_map = { up="vsplit", down="vsplit", left="hsplit", right="hsplit" }
+local type_map = { up = "vsplit", down = "vsplit", left = "hsplit", right = "hsplit" }
 
 function Node:split(dir, view, locked)
   assert(self.type == "leaf", "Tried to split non-leaf node")
@@ -106,7 +99,6 @@ function Node:split(dir, view, locked)
   end
   return child
 end
-
 
 function Node:close_active_view(root)
   local do_close = function()
@@ -135,17 +127,41 @@ function Node:close_active_view(root)
   self.active_view:try_close(do_close)
 end
 
-
 function Node:add_view(view)
   assert(self.type == "leaf", "Tried to add view to non-leaf node")
   assert(not self.locked, "Tried to add view to locked node")
+
+  if #self.views == 0 then
+    self.view_role = nil
+  end
+
   if self.views[1] and self.views[1]:is(EmptyView) then
     table.remove(self.views)
+    self.view_role = nil
   end
+
+  local is_empty = view:is(EmptyView)
+  local pane_role = is_empty and nil or (view.pane_role or "utility")
+
+  if pane_role and self.view_role and self.view_role ~= pane_role then
+    error(string.format(
+      "Cannot mix %s and %s views in the same node",
+      self.view_role,
+      pane_role
+    ))
+  end
+
+  if pane_role and not self.view_role then
+    self.view_role = pane_role
+  end
+
+  if is_empty then
+    self.view_role = nil
+  end
+
   table.insert(self.views, view)
   self:set_active_view(view)
 end
-
 
 function Node:set_active_view(view)
   assert(self.type == "leaf", "Tried to set active view on non-leaf node")
@@ -153,13 +169,11 @@ function Node:set_active_view(view)
   core.set_active_view(view)
 end
 
-
 function Node:get_view_idx(view)
   for i, v in ipairs(self.views) do
     if v == view then return i end
   end
 end
-
 
 function Node:get_node_for_view(view)
   for _, v in ipairs(self.views) do
@@ -170,7 +184,6 @@ function Node:get_node_for_view(view)
   end
 end
 
-
 function Node:get_parent_node(root)
   if root.a == self or root.b == self then
     return root
@@ -178,7 +191,6 @@ function Node:get_parent_node(root)
     return self:get_parent_node(root.a) or self:get_parent_node(root.b)
   end
 end
-
 
 function Node:get_children(t)
   t = t or {}
@@ -189,7 +201,6 @@ function Node:get_children(t)
   if self.b then self.b:get_children(t) end
   return t
 end
-
 
 function Node:get_divider_overlapping_point(px, py)
   if self.type ~= "leaf" then
@@ -205,7 +216,6 @@ function Node:get_divider_overlapping_point(px, py)
   end
 end
 
-
 function Node:get_tab_overlapping_point(px, py)
   if #self.views == 1 then return nil end
   local x, y, w, h = self:get_tab_rect(1)
@@ -213,7 +223,6 @@ function Node:get_tab_overlapping_point(px, py)
     return math.floor((px - x) / w) + 1
   end
 end
-
 
 function Node:get_child_overlapping_point(x, y)
   local child
@@ -227,13 +236,11 @@ function Node:get_child_overlapping_point(x, y)
   return child:get_child_overlapping_point(x, y)
 end
 
-
 function Node:get_tab_rect(idx)
   local tw = math.min(style.tab_width, math.ceil(self.size.x / #self.views))
   local h = style.font:get_height() + style.padding.y * 2
-  return self.position.x + (idx-1) * tw, self.position.y, tw, h
+  return self.position.x + (idx - 1) * tw, self.position.y, tw, h
 end
-
 
 function Node:get_divider_rect()
   local x, y = self.position.x, self.position.y
@@ -243,7 +250,6 @@ function Node:get_divider_rect()
     return x, y + self.a.size.y, self.size.x, style.divider_size
   end
 end
-
 
 function Node:get_locked_size()
   if self.type == "leaf" then
@@ -261,7 +267,6 @@ function Node:get_locked_size()
     end
   end
 end
-
 
 local function copy_position_and_size(dst, src)
   dst.position.x, dst.position.y = src.position.x, src.position.y
@@ -315,7 +320,6 @@ function Node:update_layout()
   end
 end
 
-
 function Node:update()
   if self.type == "leaf" then
     for _, view in ipairs(self.views) do
@@ -326,7 +330,6 @@ function Node:update()
     self.b:update()
   end
 end
-
 
 function Node:draw_tabs()
   local x, y, _, h = self:get_tab_rect(1)
@@ -358,7 +361,6 @@ function Node:draw_tabs()
   core.pop_clip_rect()
 end
 
-
 function Node:draw()
   if self.type == "leaf" then
     if #self.views > 1 then
@@ -375,8 +377,6 @@ function Node:draw()
   end
 end
 
-
-
 local RootView = View:extend()
 
 function RootView:new()
@@ -386,30 +386,34 @@ function RootView:new()
   self.mouse = { x = 0, y = 0 }
 end
 
-
 function RootView:defer_draw(fn, ...)
   table.insert(self.deferred_draws, 1, { fn = fn, ... })
 end
-
 
 function RootView:get_active_node()
   return self.root_node:get_node_for_view(core.active_view)
 end
 
-
-function RootView:open_doc(doc)
+function RootView:get_active_editor_node()
   local node = self:get_active_node()
-  if node.locked and core.last_active_view then
-    core.set_active_view(core.last_active_view)
-    node = self:get_active_node()
+  if node and node.active_view and node.active_view.accepts_docs then
+    return node
   end
-  assert(not node.locked, "Cannot open doc on locked node")
+  local v = core.last_active_editor_view
+  return v and self.root_node:get_node_for_view(v) or nil
+end
+
+function RootView:open_doc(doc, target_node)
+  local node = target_node or self:get_active_doc_node()
+  assert(node, "Cannot find a document pane to open doc")
+
   for i, view in ipairs(node.views) do
     if view.doc == doc then
       node:set_active_view(node.views[i])
       return view
     end
   end
+
   local view = DocView(doc)
   node:add_view(view)
   self.root_node:update_layout()
@@ -417,6 +421,47 @@ function RootView:open_doc(doc)
   return view
 end
 
+local function is_doc_target_node(node)
+  if not node or node.type ~= "leaf" or node.locked then
+    return false
+  end
+
+  local view = node.active_view
+
+  if view and view.accepts_docs then
+    return true
+  end
+
+  -- allow opening into an empty/unclaimed editor slot
+  return node.view_role == nil
+end
+
+local function find_first_doc_target(node)
+  if not node then return nil end
+
+  if node.type == "leaf" then
+    return is_doc_target_node(node) and node or nil
+  end
+
+  return find_first_doc_target(node.a) or find_first_doc_target(node.b)
+end
+
+function RootView:get_active_doc_node()
+  local node = self:get_active_node()
+  if is_doc_target_node(node) then
+    return node
+  end
+
+  local last = core.last_active_editor_view
+  if last then
+    node = self.root_node:get_node_for_view(last)
+    if is_doc_target_node(node) then
+      return node
+    end
+  end
+
+  return find_first_doc_target(self.root_node)
+end
 
 function RootView:on_mouse_pressed(button, x, y, clicks)
   local div = self.root_node:get_divider_overlapping_point(x, y)
@@ -437,14 +482,12 @@ function RootView:on_mouse_pressed(button, x, y, clicks)
   end
 end
 
-
 function RootView:on_mouse_released(...)
   if self.dragged_divider then
     self.dragged_divider = nil
   end
   self.root_node:on_mouse_released(...)
 end
-
 
 function RootView:on_mouse_moved(x, y, dx, dy)
   if self.dragged_divider then
@@ -472,25 +515,21 @@ function RootView:on_mouse_moved(x, y, dx, dy)
   end
 end
 
-
 function RootView:on_mouse_wheel(...)
   local x, y = self.mouse.x, self.mouse.y
   local node = self.root_node:get_child_overlapping_point(x, y)
   node.active_view:on_mouse_wheel(...)
 end
 
-
 function RootView:on_text_input(...)
   core.active_view:on_text_input(...)
 end
-
 
 function RootView:update()
   copy_position_and_size(self.root_node, self)
   self.root_node:update()
   self.root_node:update_layout()
 end
-
 
 function RootView:draw()
   self.root_node:draw()
@@ -499,6 +538,5 @@ function RootView:draw()
     t.fn(table.unpack(t))
   end
 end
-
 
 return RootView

@@ -18,6 +18,10 @@ function StatusView:new()
   self.message = nil
   self.extra_left_items = {}
   self.extra_right_items = {}
+
+  self.pane_role = "overlay"
+  self.accepts_docs = false
+  self.is_editor = false
 end
 
 function StatusView:on_mouse_pressed()

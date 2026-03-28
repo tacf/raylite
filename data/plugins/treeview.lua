@@ -129,10 +129,6 @@ function TreeView:on_mouse_pressed(button, x, y)
     self.hovered_item.expanded = not self.hovered_item.expanded
   else
     core.try(function()
-      local target = get_safe_open_target(self)
-      if target then
-        core.set_active_view(target)
-      end
       core.root_view:open_doc(core.open_doc(self.hovered_item.filename))
     end)
   end
@@ -188,10 +184,9 @@ function TreeView:draw()
 end
 
 local view = TreeView()
-local split = core.root_view:get_active_node()
-local editor_node = split:split("left", view, false)
 
-view.open_fallback_node = editor_node
+local split = core.root_view:get_active_doc_node() or core.root_view:get_active_node()
+split:split("left", view, false)
 
 local width = math.max(select(1, renderer.get_size()), 1)
 split.divider = math.max(0.10, math.min(0.50, config.treeview_size / width))

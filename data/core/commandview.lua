@@ -12,7 +12,6 @@ function SingleLineDoc:insert(line, col, text)
   SingleLineDoc.super.insert(self, line, col, text:gsub("\n", ""))
 end
 
-
 local CommandView = DocView:extend()
 
 local max_suggestions = 10
@@ -39,13 +38,16 @@ function CommandView:new()
   self.font = "font"
   self.size.y = 0
   self.label = ""
-end
 
+  -- command view is doc-like internally, but not a real editor pane
+  self.pane_role = "overlay"
+  self.accepts_docs = false
+  self.is_editor = false
+end
 
 function CommandView:get_name()
   return View.get_name(self)
 end
-
 
 function CommandView:get_line_screen_position()
   local x = CommandView.super.get_line_screen_position(self, 1)
@@ -54,21 +56,17 @@ function CommandView:get_line_screen_position()
   return x, y + (self.size.y - lh) / 2
 end
 
-
 function CommandView:get_scrollable_size()
   return 0
 end
-
 
 function CommandView:scroll_to_make_visible()
   -- no-op function to disable this functionality
 end
 
-
 function CommandView:get_text()
   return self.doc:get_text(1, 1, 1, math.huge)
 end
-
 
 function CommandView:set_text(text, select)
   self.doc:remove(1, 1, math.huge, math.huge)
@@ -78,7 +76,6 @@ function CommandView:set_text(text, select)
   end
 end
 
-
 function CommandView:move_suggestion_idx(dir)
   local n = self.suggestion_idx + dir
   self.suggestion_idx = common.clamp(n, 1, #self.suggestions)
@@ -86,13 +83,11 @@ function CommandView:move_suggestion_idx(dir)
   self.last_change_id = self.doc:get_change_id()
 end
 
-
 function CommandView:complete()
   if #self.suggestions > 0 then
     self:set_text(self.suggestions[self.suggestion_idx].text)
   end
 end
-
 
 function CommandView:submit()
   local suggestion = self.suggestions[self.suggestion_idx]
@@ -101,7 +96,6 @@ function CommandView:submit()
   self:exit(true)
   submit(text, suggestion)
 end
-
 
 function CommandView:enter(text, submit, suggest, cancel)
   if self.state ~= default_state then
@@ -118,7 +112,6 @@ function CommandView:enter(text, submit, suggest, cancel)
   self.label = text .. ": "
 end
 
-
 function CommandView:exit(submitted, inexplicit)
   if core.active_view == self then
     core.set_active_view(core.last_active_view)
@@ -130,16 +123,13 @@ function CommandView:exit(submitted, inexplicit)
   if not submitted then cancel(not inexplicit) end
 end
 
-
 function CommandView:get_gutter_width()
   return self.gutter_width
 end
 
-
 function CommandView:get_suggestion_line_height()
   return self:get_font():get_height() + style.padding.y
 end
-
 
 function CommandView:update_suggestions()
   local t = self.state.suggest(self:get_text()) or {}
@@ -156,7 +146,6 @@ function CommandView:update_suggestions()
   self.suggestions = res
   self.suggestion_idx = 1
 end
-
 
 function CommandView:update()
   CommandView.super.update(self)
@@ -199,11 +188,9 @@ function CommandView:update()
   self:move_towards(self.size, "y", dest)
 end
 
-
 function CommandView:draw_line_highlight()
   -- no-op function to disable this functionality
 end
-
 
 function CommandView:draw_line_gutter(idx, x, y)
   local yoffset = self:get_line_text_y_offset()
@@ -214,7 +201,6 @@ function CommandView:draw_line_gutter(idx, x, y)
   renderer.draw_text(self:get_font(), self.label, x, y + yoffset, color)
   core.pop_clip_rect()
 end
-
 
 local function draw_suggestions_box(self)
   local lh = self:get_suggestion_line_height()
@@ -251,6 +237,5 @@ function CommandView:draw()
   CommandView.super.draw(self)
   core.root_view:defer_draw(draw_suggestions_box, self)
 end
-
 
 return CommandView

@@ -4,15 +4,31 @@ local DocView = require "core.docview"
 local command = require "core.command"
 local common = require "core.common"
 
+local function is_doc_target(node)
+  if not node or node.type ~= "leaf" or node.locked then
+    return false
+  end
+
+  if node.active_view and node.active_view.accepts_docs then
+    return true
+  end
+
+  return node.view_role == nil
+end
+
+local function get_target_node()
+  return core.root_view:get_active_doc_node() or core.root_view:get_active_node()
+end
+
 
 local t = {
   ["root:close"] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     node:close_active_view(core.root_view.root_node)
   end,
 
   ["root:switch-to-previous-tab"] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local idx = node:get_view_idx(core.active_view)
     idx = idx - 1
     if idx < 1 then idx = #node.views end
@@ -20,7 +36,7 @@ local t = {
   end,
 
   ["root:switch-to-next-tab"] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local idx = node:get_view_idx(core.active_view)
     idx = idx + 1
     if idx > #node.views then idx = 1 end
@@ -28,7 +44,7 @@ local t = {
   end,
 
   ["root:move-tab-left"] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local idx = node:get_view_idx(core.active_view)
     if idx > 1 then
       table.remove(node.views, idx)
@@ -37,7 +53,7 @@ local t = {
   end,
 
   ["root:move-tab-right"] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local idx = node:get_view_idx(core.active_view)
     if idx < #node.views then
       table.remove(node.views, idx)
@@ -46,14 +62,14 @@ local t = {
   end,
 
   ["root:shrink"] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local parent = node:get_parent_node(core.root_view.root_node)
     local n = (parent.a == node) and -0.1 or 0.1
     parent.divider = common.clamp(parent.divider + n, 0.1, 0.9)
   end,
 
   ["root:grow"] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local parent = node:get_parent_node(core.root_view.root_node)
     local n = (parent.a == node) and 0.1 or -0.1
     parent.divider = common.clamp(parent.divider + n, 0.1, 0.9)
@@ -63,7 +79,7 @@ local t = {
 
 for i = 1, 9 do
   t["root:switch-to-tab-" .. i] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local view = node.views[i]
     if view then
       node:set_active_view(view)
@@ -74,7 +90,7 @@ end
 
 for _, dir in ipairs { "left", "right", "up", "down" } do
   t["root:split-" .. dir] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local av = node.active_view
     node:split(dir)
     if av:is(DocView) then
@@ -83,23 +99,23 @@ for _, dir in ipairs { "left", "right", "up", "down" } do
   end
 
   t["root:switch-to-" .. dir] = function()
-    local node = core.root_view:get_active_node()
+    local node = get_target_node()
     local x, y
     if dir == "left" or dir == "right" then
       y = node.position.y + node.size.y / 2
       x = node.position.x + (dir == "left" and -1 or node.size.x + style.divider_size)
     else
       x = node.position.x + node.size.x / 2
-      y = node.position.y + (dir == "up"   and -1 or node.size.y + style.divider_size)
+      y = node.position.y + (dir == "up" and -1 or node.size.y + style.divider_size)
     end
     local target = core.root_view.root_node:get_child_overlapping_point(x, y)
-    if target and not target:get_locked_size() then
+
+    if is_doc_target(target) then
       core.set_active_view(target.active_view)
     end
   end
 end
 
 command.add(function()
-  local node = core.root_view:get_active_node()
-  return not node:get_locked_size()
+  return get_target_node() ~= nil
 end, t)
