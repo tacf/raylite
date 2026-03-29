@@ -9,6 +9,34 @@ local DocView = require "core.docview"
 
 local EmptyView = View:extend()
 
+local function overlay_contains_point(entry, x, y)
+  local view = entry.view
+  return x >= view.position.x
+      and y >= view.position.y
+      and x < view.position.x + view.size.x
+      and y < view.position.y + view.size.y
+end
+
+local function is_doc_target_node(node)
+  if not node or node.type ~= "leaf" or node.locked then
+    return false
+  end
+
+  if node.active_view and node.active_view.accepts_docs then
+    return true
+  end
+
+  return node.view_role == nil or node.view_role == "editor"
+end
+
+local function find_first_doc_target(node)
+  if not node then return nil end
+  if node.type == "leaf" then
+    return is_doc_target_node(node) and node or nil
+  end
+  return find_first_doc_target(node.a) or find_first_doc_target(node.b)
+end
+
 local function draw_text(x, y, color)
   local th = style.big_font:get_height()
   local dh = th + style.padding.y * 2
@@ -384,6 +412,7 @@ function RootView:new()
   self.root_node = Node()
   self.deferred_draws = {}
   self.mouse = { x = 0, y = 0 }
+  self.overlays = {}
 end
 
 function RootView:defer_draw(fn, ...)
@@ -391,7 +420,122 @@ function RootView:defer_draw(fn, ...)
 end
 
 function RootView:get_active_node()
-  return self.root_node:get_node_for_view(core.active_view)
+  local node = self.root_node:get_node_for_view(core.active_view)
+  if node then
+    return node
+  end
+
+  if core.last_active_editor_view then
+    node = self.root_node:get_node_for_view(core.last_active_editor_view)
+    if node then
+      return node
+    end
+  end
+
+  if core.last_active_view then
+    return self.root_node:get_node_for_view(core.last_active_view)
+  end
+end
+
+function RootView:get_active_doc_node()
+  local node = self:get_active_node()
+  if is_doc_target_node(node) then
+    return node
+  end
+
+  if core.last_active_editor_view then
+    node = self.root_node:get_node_for_view(core.last_active_editor_view)
+    if is_doc_target_node(node) then
+      return node
+    end
+  end
+
+  return find_first_doc_target(self.root_node)
+end
+
+function RootView:is_overlay_visible(view)
+  for i = #self.overlays, 1, -1 do
+    local entry = self.overlays[i]
+    if entry.view == view and entry.visible then
+      return true, entry
+    end
+  end
+  return false, nil
+end
+
+function RootView:get_top_overlay()
+  for i = #self.overlays, 1, -1 do
+    local entry = self.overlays[i]
+    if entry.visible then
+      return entry
+    end
+  end
+end
+
+function RootView:get_overlay_overlapping_point(x, y)
+  for i = #self.overlays, 1, -1 do
+    local entry = self.overlays[i]
+    if entry.visible and overlay_contains_point(entry, x, y) then
+      return entry
+    end
+  end
+end
+
+function RootView:update_overlay_layout(entry)
+  local view = entry.view
+  local options = entry.options or {}
+  local x, y, w, h
+
+  if options.layout then
+    x, y, w, h = options.layout(self, view, entry)
+  elseif view.get_overlay_rect then
+    x, y, w, h = view:get_overlay_rect(self, entry)
+  else
+    w = math.floor(self.size.x * 0.6)
+    h = math.floor(self.size.y * 0.25)
+    x = math.floor((self.size.x - w) / 2)
+    y = math.floor(self.size.y * 0.12)
+  end
+
+  view.position.x = math.floor(x or 0)
+  view.position.y = math.floor(y or 0)
+  view.size.x = math.floor(w or 0)
+  view.size.y = math.floor(h or 0)
+end
+
+function RootView:show_overlay(view, options)
+  local visible, entry = self:is_overlay_visible(view)
+  if visible then
+    entry.options = options or entry.options or {}
+    entry.visible = true
+    self:update_overlay_layout(entry)
+    core.set_active_view(view)
+    core.redraw = true
+    return entry
+  end
+
+  entry = {
+    view = view,
+    visible = true,
+    options = options or {},
+  }
+
+  table.insert(self.overlays, entry)
+  self:update_overlay_layout(entry)
+  core.set_active_view(view)
+  core.redraw = true
+  return entry
+end
+
+function RootView:hide_overlay(view)
+  for i = #self.overlays, 1, -1 do
+    if self.overlays[i].view == view then
+      table.remove(self.overlays, i)
+      core.redraw = true
+      return true
+    end
+  end
+  return false
 end
 
 function RootView:get_active_editor_node()
@@ -406,6 +550,7 @@ end
 function RootView:open_doc(doc, target_node)
   local node = target_node or self:get_active_doc_node()
   assert(node, "Cannot find a document pane to open doc")
+  assert(not node.locked, "Cannot open doc on locked node")
 
   for i, view in ipairs(node.views) do
     if view.doc == doc then
@@ -419,21 +564,6 @@ function RootView:open_doc(doc, target_node)
   self.root_node:update_layout()
   view:scroll_to_line(view.doc:get_selection(), true, true)
   return view
-end
-
-local function is_doc_target_node(node)
-  if not node or node.type ~= "leaf" or node.locked then
-    return false
-  end
-
-  local view = node.active_view
-
-  if view and view.accepts_docs then
-    return true
-  end
-
-  -- allow opening into an empty/unclaimed editor slot
-  return node.view_role == nil
 end
 
 local function find_first_doc_target(node)
@@ -464,11 +594,25 @@ function RootView:get_active_doc_node()
 end
 
 function RootView:on_mouse_pressed(button, x, y, clicks)
+  local top = self:get_top_overlay()
+  local hit = self:get_overlay_overlapping_point(x, y)
+
+  if top and (top.options.modal or hit) then
+    if hit then
+      core.set_active_view(hit.view)
+      hit.view:on_mouse_pressed(button, x, y, clicks)
+    elseif top.options.close_on_click_outside and top.view.exit then
+      top.view:exit(false, true)
+    end
+    return
+  end
+
   local div = self.root_node:get_divider_overlapping_point(x, y)
   if div then
     self.dragged_divider = div
     return
   end
+
   local node = self.root_node:get_child_overlapping_point(x, y)
   local idx = node:get_tab_overlapping_point(x, y)
   if idx then
@@ -486,10 +630,26 @@ function RootView:on_mouse_released(...)
   if self.dragged_divider then
     self.dragged_divider = nil
   end
+
+  local top = self:get_top_overlay()
+  local hit = self:get_overlay_overlapping_point(self.mouse.x, self.mouse.y)
+
+  if top and top.options.modal then
+    top.view:on_mouse_released(...)
+    return
+  end
+
+  if hit then
+    hit.view:on_mouse_released(...)
+    return
+  end
+
   self.root_node:on_mouse_released(...)
 end
 
 function RootView:on_mouse_moved(x, y, dx, dy)
+  self.mouse.x, self.mouse.y = x, y
+
   if self.dragged_divider then
     local node = self.dragged_divider
     if node.type == "hsplit" then
@@ -501,7 +661,25 @@ function RootView:on_mouse_moved(x, y, dx, dy)
     return
   end
 
-  self.mouse.x, self.mouse.y = x, y
+  local top = self:get_top_overlay()
+  local hit = self:get_overlay_overlapping_point(x, y)
+
+  if top and top.options.modal then
+    if hit then
+      hit.view:on_mouse_moved(x, y, dx, dy)
+      system.set_cursor(hit.view.cursor or "arrow")
+    else
+      system.set_cursor("arrow")
+    end
+    return
+  end
+
+  if hit then
+    hit.view:on_mouse_moved(x, y, dx, dy)
+    system.set_cursor(hit.view.cursor or "arrow")
+    return
+  end
+
   self.root_node:on_mouse_moved(x, y, dx, dy)
 
   local node = self.root_node:get_child_overlapping_point(x, y)
@@ -517,6 +695,19 @@ end
 
 function RootView:on_mouse_wheel(...)
   local x, y = self.mouse.x, self.mouse.y
+  local top = self:get_top_overlay()
+  local hit = self:get_overlay_overlapping_point(x, y)
+
+  if top and top.options.modal then
+    top.view:on_mouse_wheel(...)
+    return
+  end
+
+  if hit then
+    hit.view:on_mouse_wheel(...)
+    return
+  end
+
   local node = self.root_node:get_child_overlapping_point(x, y)
   node.active_view:on_mouse_wheel(...)
 end
@@ -529,10 +720,39 @@ function RootView:update()
   copy_position_and_size(self.root_node, self)
   self.root_node:update()
   self.root_node:update_layout()
+
+  for _, entry in ipairs(self.overlays) do
+    if entry.visible then
+      self:update_overlay_layout(entry)
+      entry.view:update()
+      self:update_overlay_layout(entry)
+    end
+  end
 end
 
 function RootView:draw()
   self.root_node:draw()
+
+  for _, entry in ipairs(self.overlays) do
+    if entry.visible then
+      local opt = entry.options or {}
+      if opt.dim then
+        renderer.draw_rect(
+          self.position.x,
+          self.position.y,
+          self.size.x,
+          self.size.y,
+          opt.dim_color or { 0, 0, 0, 100 }
+        )
+      end
+
+      local pos, size = entry.view.position, entry.view.size
+      core.push_clip_rect(pos.x, pos.y, size.x + pos.x % 1, size.y + pos.y % 1)
+      entry.view:draw()
+      core.pop_clip_rect()
+    end
+  end
+
   while #self.deferred_draws > 0 do
     local t = table.remove(self.deferred_draws)
     t.fn(table.unpack(t))
