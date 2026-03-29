@@ -114,6 +114,23 @@ end
 -- Basic helpers
 -- ---------------------------------------------------------------------------
 
+local function is_command_input_active()
+  if command_prompt_active then
+    return true
+  end
+
+  if core.command_view and core.active_view == core.command_view then
+    return true
+  end
+
+  if core.root_view and core.root_view.is_overlay_visible and core.command_view then
+    local visible = core.root_view:is_overlay_visible(core.command_view)
+    return visible
+  end
+
+  return false
+end
+
 local function line_text(d, line)
   return d.lines[line] or ""
 end
@@ -1443,7 +1460,7 @@ if not core.__vim_base_on_event then
 end
 
 core.on_event = function(type, ...)
-  if command_prompt_active then
+  if is_command_input_active() then
     return core.__vim_base_on_event(type, ...)
   end
 
@@ -1460,8 +1477,6 @@ core.on_event = function(type, ...)
       return true
     end
 
-    -- Important: let normal key processing continue here so textinput still
-    -- arrives for printable commands and modifier state stays correct.
     return core.__vim_base_on_event(type, ...)
   end
 
@@ -1490,7 +1505,7 @@ if not core.root_view.__vim_base_on_text_input then
 end
 
 core.root_view.on_text_input = function(self, ...)
-  if command_prompt_active or vim.mode == "insert" then
+  if is_command_input_active() or vim.mode == "insert" then
     return self.__vim_base_on_text_input(self, ...)
   end
 end

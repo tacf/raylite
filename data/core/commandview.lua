@@ -101,7 +101,7 @@ function CommandView:set_text(text, select)
 end
 
 function CommandView:move_suggestion_idx(dir)
-  local n = self.suggestion_idx + dir
+  local n = self.suggestion_idx - dir
   self.suggestion_idx = common.clamp(n, 1, #self.suggestions)
   self:complete()
   self.last_change_id = self.doc:get_change_id()
